@@ -10,22 +10,40 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont
 import numpy as np
 import random
 
-USE_LATEXML = True                       # 建議 True
-MIN_TOKEN_LEN = 2                        # 純文字最短字長
-PADDING_PX = 4                           # 白邊
-OUT_SIZE = (128, 128)                    # 最終統一尺寸
-TRAIN_VAL_TEST = (0.8, 0.1, 0.1)         # 切分比例
+USE_LATEXML = True
+MIN_TOKEN_LEN = 2
+PADDING_PX = 4
+OUT_SIZE = (128, 128)
+TRAIN_VAL_TEST = (0.8, 0.1, 0.1)
 RANDOM_SEED = 42
-MAX_MATH_PER_DOC = 300                   # 每篇最多保留的公式數
-MATH_BATCH = 100                         # 一次批次渲染幾個公式
-DEDUP_PER_DOC = True 
-MAX_SAMPLE = 300
+MAX_MATH_PER_DOC = 300
+MATH_BATCH = 100
+ONLY_FIRST_N_TEX = 300  # 只跑前 300 篇
+LATEXMLC = "latexmlc"   # 需可執行
+TECTONIC = shutil.which("tectonic") or "/snap/bin/tectonic"
+
+FORBIDDEN_RE = re.compile(
+    r"(\\newcommand|\\renewcommand|\\def|\\edef|\\gdef|\\write|\\openout|\\input|\\include|\\usepackage|\\catcode|\\csname|\\endcsname|\\loop|\\repeat|\\read|\\verbatim|\\special|\\immediate|\\openin|\\closein|\\write18)",
+    re.IGNORECASE,
+)
+
+ALLOWED_ENVS = {
+    "equation", "equation*", "align", "align*", "aligned",
+    "gather", "gather*", "multline", "multline*", "eqnarray",
+    "split"
+}
+
+PREAMBLE = r"""\documentclass[preview,border=0pt]{standalone}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage[T1]{fontenc}
+\begin{document}
+"""
 
 @dataclass
-class Item:    #最小單位
-    kind: str  #類型(數學、文字)
-    content: str    #內容
-    doc_id: str     #檔名
+class Item:
+    kind: str   # "math" / "text"
+    content: str
+    doc_id: str
 
 def run(cmd: List[str], cwd: Optional[Path] = None, timeout: int = 30,check:bool = True)->int:  #統一呼叫 latexmlc、tectonic/pdflatex。
     proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
@@ -38,119 +56,138 @@ def run(cmd: List[str], cwd: Optional[Path] = None, timeout: int = 30,check:bool
 def sha1(s: str) -> str:
     return hashlib.sha1(s.encode("utf-8")).hexdigest()
 
+def mk_workdir_for_tectonic() -> Path:
+    root = Path.home() / ".cache" / "tex_tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(dir=str(root)))
+
 """正規化.tex數學格式"""
-def normalize_tex_marco(raw_text:str)->str:
-    norm = raw_text
-    norm = re.sub(r'\\beq\b',r'\\begin{equation}',norm)
-    norm = re.sub(r'\\eeq\b',r'\\end{equation}',norm)
-    norm = re.sub(r'\\beqa\b',r'\\begin{eqnarray}',norm)
-    norm = re.sub(r'\\eeqa\b',r'\\end{eqnarray}',norm)
-    norm = re.sub(r'\\eq\b',r'\\begin{equation}',norm)
-    norm = re.sub(r'\\ee\b',r'\\end{equation}',norm)
-    return norm
+def normalize_tex_marco(s:str)->str:
+    return re.sub(r"\s+\n", "\n", s).strip()
 
-def safe_findall(pattern: str, text: str) -> list[str]:
-        out = []
-        for m in re.finditer(pattern, text, flags=re.S):
-            try:
-                out.append(m.group(1).strip())
-            except Exception:
-                continue
-        return out
+def prepare_math_body(math_src: str) -> tuple[bool, str, str]:
+    raw = math_src.strip()
+    if not raw:
+        return (False, "", "empty")
+    s = re.sub(r"(?<!\\)%.*$", "", raw, flags=re.MULTILINE).strip()
+    s = normalize_tex_marco(s)
+    if FORBIDDEN_RE.search(s):
+        return None
+
+    if "#" in s:
+        return None
+    # $..$
+    if re.fullmatch(r"\$.*\$", s, flags=re.DOTALL):
+        s = s[1:-1].strip()
+    # \(..\)
+    m = re.fullmatch(r"\\\((.*)\\\)", s, flags=re.DOTALL)
+    if m:
+        s = m.group(1).strip()
+    #  \[..\]
+    m = re.fullmatch(r"\\\[(.*)\\\]", s, flags=re.DOTALL)
+    if m:
+        s = m.group(1).strip()
+    if "\\begin{" in s and "\\end{" in s:
+        env = re.findall(r"\\begin\{([A-Za-z*]+)\}", s)
+        if not env:
+            return None
+        if any(e not in ALLOWED_ENVS for e in env):
+            return None
+        return s  
+
+    return s or None
+
+def wrap_body(clean_src: str) -> str:
+    t = clean_src.lstrip()
+    if t.startswith("\\begin{"):
+        return t
+    return f"${clean_src}$"
+
+def pdf_page_to_png(pdf_path: Path, page_index: int, out_path: Path):
+    doc = fitz.open(str(pdf_path))
+    page = doc[page_index]
+    pix = page.get_pixmap(matrix=fitz.Matrix(3.0, 3.0), alpha=False)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples).convert("L")
+    img = ImageOps.autocontrast(img)
+
+    arr = np.array(img)
+    mask = arr < 250
+    if mask.any():
+        ys, xs = np.where(mask)
+        img = img.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+
+    img = ImageOps.expand(img, border=PADDING_PX, fill=255)
+    # 統一大小（等比縮放，居中）
+    img.thumbnail((OUT_SIZE[0] - 2 * PADDING_PX, OUT_SIZE[1] - 2 * PADDING_PX), Image.BICUBIC)
+    canvas = Image.new("L", OUT_SIZE, 255)
+    ox = (OUT_SIZE[0] - img.width) // 2
+    oy = (OUT_SIZE[1] - img.height) // 2
+    canvas.paste(img, (ox, oy))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+
+def compile_tex_to_pdf(tex_src: str, out_dir: Path, jobname: str = "unit") -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tex_path = out_dir / f"{jobname}.tex"
+    pdf_path = out_dir / f"{jobname}.pdf"
+    tex_path.write_text(tex_src, encoding="utf-8")
+
+    run([TECTONIC, "--keep-logs", "--outdir", str(out_dir), str(tex_path)], cwd=None, timeout=90)
+    if not pdf_path.exists():
+        raise RuntimeError(f"PDF not produced: {pdf_path}")
+    return pdf_path
 
 
-"""lateXML沒有math產出時，用regex"""
-def fall_back_regex(text_src:str)->list[str]:
-    maker = "<<<DOLLAR_ESC"
-    tex_src_safe = text_src.replace(r"\$",maker)
-    math_list:list[str] = []
-    math_list+= safe_findall(r'\$\$(.+?)\$\$',tex_src_safe)     #處理 $$ $$
-    math_list += safe_findall(r'\\\[(.+?)\\\]',tex_src_safe) #處理 \[ ]\
-    math_list += safe_findall(r'\\\((.+?)\\\)',tex_src_safe) #處理 \( )\
-    math_list += safe_findall(r'(?<!\$)\$(.+?)\$(?!\$)',tex_src_safe)  #處理 $ $
-
-    envs = ["equation", "eqnarray", "align", "align\*", "gather", "gather\*"]
-    for env in envs:
-        pattern = rf'\\begin\{{{env}\}}(.+?)\\end\{{{env}\}}'
-        math_list += safe_findall(pattern,tex_src_safe)
-    # 去重、過濾空字串
-    uniq = []
-    seen = set()
-    for s in math_list:
-        s.replace(maker,r"\$")
-        if s and s not in seen:
-            seen.add(s)
-            uniq.append(s)
-    return uniq
-
-def extract_latexml(tex_path: Path,logs_dir: Optional[Path] = None) -> List[Item]:
-    logs_dir.mkdir(parents=True, exist_ok=True)
-
-    DEDUP_PER_DOC = globals().get("DEDUP_PER_DOC", True)
-    MIN_TOKEN_LEN = globals().get("MIN_TOKEN_LEN", 2)
-
-    raw_tex = tex_path.read_text(encoding="utf-8",errors="ignore")
-    norm_tex_src = normalize_tex_marco(raw_tex)
-    items:List[Item] = []
+def extract_latexml(tex_path: Path, logs_dir: Optional[Path] = None, dedup_per_doc: bool = True) -> List[Item]:
+    if logs_dir:
+        logs_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         html_path = td / "out.html"
-        log_path = logs_dir / f"{tex_path.stem}.latexml.log"
-        norm_tex_path = td / f"{tex_path.stem}_norm.tex"
-        norm_tex_path.write_text(norm_tex_src, encoding="utf-8")
-
+        log_path = (logs_dir / f"{tex_path.stem}.latexml.log") if logs_dir else None
         cmd = [
-            "latexmlc",
-            "--preload=article.cls",
+            LATEXMLC,
             "--preload=amsmath.sty",
-            "--preload=amssymb.sty",
-            "--preload=mathtools.sty",
             "--format=html5",
-            f"--log={str(log_path)}",
-            "--timeout=120",
             "--dest", str(html_path),
-            str(norm_tex_path),
+            tex_path.name
         ]
+        if log_path:
+            cmd.insert(1, f"--log={str(log_path)}")
+        run(cmd, cwd=tex_path.parent, timeout=180)
+        html = html_path.read_text(encoding="utf-8", errors="ignore")
 
-        rc = run(cmd,cwd=None,timeout=60,check=False)
-        html = html_path.read_text(encoding="utf-8", errors="ignore") if html_path.exists() else ""
-        soup = BeautifulSoup(html, "lxml") if html else None #解析HTML
-    
-    math_cnt = 0
-    if soup:
-        math_node = soup.find_all("math")
-        for m in math_node: #抽取數學
-            ann = m.find("annotation", attrs={"encoding": "application/x-tex"})
-            if ann and ann.string:
-                tex_str = ann.string.strip()
-                if tex_str:
-                    items.append(Item(kind="math", content=tex_str, doc_id=tex_path.stem))
-                    math_cnt+=1
-        #把 <math> 全移掉後抽純文字
-        for tag in math_node:  
-            tag.decompose()
-        text = soup.get_text(separator=" ", strip=True)
-        tokens = re.findall(r"[A-Za-z][A-Za-z0-9_\-]*", text)
-        tokens = [t for t in tokens if len(t) >= MIN_TOKEN_LEN]
-        for t in tokens:
-            items.append(Item(kind="text", content=t, doc_id=tex_path.stem))
-    
-    if math_cnt == 0:
-        fb_math = fall_back_regex(norm_tex_src)
-        for s in fb_math:
-            items.append(Item(kind="math",content=s,doc_id=tex_path.stem))
-        text_simplified = re.sub(r"\\[a-zA-Z]+(\s*\{[^}]*\})*", " ", norm_tex_src)  # 砍常見命令
-        text_simplified = re.sub(r"%.*", " ", text_simplified)                      # 去行註解
-        text_simplified = re.sub(r"\s+", " ", text_simplified)
-        tokens = re.findall(r"[A-Za-z][A-Za-z0-9_\-]*", text_simplified)
-        tokens = [t for t in tokens if len(t) >= MIN_TOKEN_LEN]
-        for t in tokens:
-            items.append(Item(kind="text", content=t, doc_id=tex_path.stem))
+    soup = BeautifulSoup(html, "lxml")
+    items: List[Item] = []
 
-    #單篇去重
-    if DEDUP_PER_DOC:
-        seen: set[tuple[str, str]] = set()
+    # 數學
+    for m in soup.find_all("math"):
+        ann_tex = None
+        for enc in ("application/x-tex", "TeX", "application/x-latex"):
+            ann = m.find("annotation", attrs={"encoding": enc})
+            if ann:
+                ann_tex = ann.get_text(strip=True)
+                if ann_tex:
+                    break
+        # 落空就用 <math> 內文（最末路的 fallback）
+        if not ann_tex:
+            ann_tex = m.get_text(" ", strip=True)
+
+        if ann_tex:
+            items.append(Item(kind="math", content=ann_tex, doc_id=tex_path.stem))
+
+    # 文字：移除 math 再取 body
+    for tag in soup.find_all("math"):
+        tag.decompose()
+    text = soup.get_text(separator=" ", strip=True)
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9_\-]*", text)
+    tokens = [t for t in tokens if len(t) >= MIN_TOKEN_LEN]
+    for t in tokens:
+        items.append(Item(kind="text", content=t, doc_id=tex_path.stem))
+
+    if dedup_per_doc:
+        seen = set()
         uniq: List[Item] = []
         for it in items:
             key = (it.kind, it.content)
@@ -159,72 +196,92 @@ def extract_latexml(tex_path: Path,logs_dir: Optional[Path] = None) -> List[Item
                 uniq.append(it)
         items = uniq
 
-    math_n = sum(1 for it in items if it.kind == "math")
-    text_n = sum(1 for it in items if it.kind == "text")
-    print(f"[DEBUG] {tex_path.name}: math={math_n}, text={text_n} (dedup={DEDUP_PER_DOC}, max_math={MAX_MATH_PER_DOC})")
-    return items
+    # 限制每篇數學上限
+    m_cnt = 0
+    trimmed: List[Item] = []
+    for it in items:
+        if it.kind == "math":
+            if m_cnt < MAX_MATH_PER_DOC:
+                trimmed.append(it)
+                m_cnt += 1
+        else:
+            trimmed.append(it)
 
-# --- Batch 渲染數學公式 ---
-FONT = ImageFont.load_default()
+    print(f"[DEBUG] {tex_path.name}: math_found={sum(1 for x in trimmed if x.kind=='math')}, text={sum(1 for x in trimmed if x.kind=='text')}")
+    return trimmed
 
+"""渲染文字圖"""
 def render_text_token(token: str, out_path: Path):
     img = Image.new("L", OUT_SIZE, 255)
     draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
     try:
-        bbox = draw.textbbox((0, 0), token, font=FONT)   # Pillow >= 10
+        bbox = draw.textbbox((0, 0), token, font=font)   # Pillow >= 10
         w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
     except AttributeError:
-        w, h = draw.textsize(token, font=FONT)           # 舊版 Pillow
-    draw.text(((OUT_SIZE[0]-w)//2, (OUT_SIZE[1]-h)//2), token, fill=0, font=FONT)
+        w, h = draw.textsize(token, font=font)           # 舊版 Pillow
+    draw.text(((OUT_SIZE[0]-w)//2, (OUT_SIZE[1]-h)//2), token, fill=0, font=font)
     img.save(out_path)
 
 """批次渲染公式"""
-def render_math_batch(math_list: List[str], outs: List[Path]):
+def render_math_batch(math_list: List[str], outs: List[Path], logs_dir: Optional[Path] = None):
     assert len(math_list) == len(outs)
-    preamble = r"""\documentclass[preview,border=0pt]{standalone}
-\usepackage{amsmath,amssymb,amsfonts}
-\usepackage[T1]{fontenc}
-\begin{document}
-"""
-    body = "\n\\newpage\n".join(f"${m}$" for m in math_list) #把m個公式用 \newpage 分頁，組成一份 LaTeX 原始碼
-    tex_src = preamble + body + "\n\\end{document}\n"
+    cleaned: List[Tuple[str, Path]] = []
+    for src, outp in zip(math_list, outs):
+        clean = prepare_math_body(src)
+        if clean:
+            cleaned.append((clean, outp))
 
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        tex_path = td / "batch.tex"
-        pdf_path = td / "batch.pdf"
-        tex_path.write_text(tex_src, encoding="utf-8") 
+    if not cleaned:
+        return 0
 
-        compiler = shutil.which("tectonic") or shutil.which("pdflatex")#優先用 tectonic
-        if compiler.endswith("pdflatex"):
-            run(["pdflatex", "-interaction=nonstopmode", "-halt-on-error", str(tex_path)],
-                timeout=120)
-        else:
-            run(["tectonic", str(tex_path)], timeout=120)
-            
-        doc = fitz.open(str(pdf_path))
-        for i, out in enumerate(outs):
-            page = doc[i]  #頁面
-            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples).convert("L") #灰階圖
-            img = ImageOps.autocontrast(img)                                                #自動調整對比度
-            arr = np.array(img)                                                             #存成陣列
-            mask = arr < 250                                                                #限定250*250範圍
-            if mask.any():
-                ys, xs = np.where(mask)
-                img = img.crop((xs.min(), ys.min(), xs.max()+1, ys.max()+1))
-            img = ImageOps.expand(img, border=PADDING_PX, fill=255)                         #填滿255*255
-            img.thumbnail((OUT_SIZE[0]-2*PADDING_PX, OUT_SIZE[1]-2*PADDING_PX), Image.BICUBIC)
-            canvas = Image.new("L", OUT_SIZE, 255)
-            canvas.paste(img, ((OUT_SIZE[0]-img.width)//2, (OUT_SIZE[1]-img.height)//2))
-            canvas.save(out)
+    bodies = [wrap_body(c) for c, _ in cleaned]
+    body = "\n\\newpage\n".join(bodies)
+    tex_src = PREAMBLE + body + "\n\\end{document}\n"
 
-# --- 文字 token 用 PIL 畫 ---
-FONT = ImageFont.load_default()
+    td = mk_workdir_for_tectonic()
+    ok = 0
+    try:
+        pdf = compile_tex_to_pdf(tex_src, td, jobname="batch")
+        for i, (_, outp) in enumerate(cleaned):
+            try:
+                pdf_page_to_png(pdf, i, outp)
+                ok += 1
+            except Exception as e:
+                if logs_dir:
+                    (logs_dir / "render_batch_errors.log").open("a", encoding="utf-8").write(f"{e}\n")
+        return ok
+    except Exception as e:
+        if logs_dir:
+            (logs_dir / "render_batch_errors.log").open("a", encoding="utf-8").write(f"{e}\n")
+        return 0
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+"""單獨渲染公式"""          
+def render_math_single(math_src: str, out_path: Path, logs_dir: Optional[Path] = None):
+    clean = prepare_math_body(math_src)
+    if not clean:
+        # 不安全或空白
+        return False
+    body = wrap_body(clean)
+    tex_src = PREAMBLE + body + "\n\\end{document}\n"
+
+    td = mk_workdir_for_tectonic()
+    try:
+        pdf = compile_tex_to_pdf(tex_src, td, jobname="unit")
+        pdf_page_to_png(pdf, 0, out_path)
+        return True
+    except Exception as e:
+        if logs_dir:
+            (logs_dir / "render_single_errors.log").open("a", encoding="utf-8").write(f"{e}\n")
+        return False
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    
 
 def atom_path(atoms_dir: Path, kind: str, token: str) -> Path: #快取檔名
     return atoms_dir / kind / f"{sha1(kind + '::' + token)}.png"
-
 
 def build_dataset(tex_root: Path, out_root: Path):
     random.seed(RANDOM_SEED)
@@ -247,28 +304,42 @@ def build_dataset(tex_root: Path, out_root: Path):
     tmp_dir.mkdir(exist_ok=True)
 
     all_pngs: List[Tuple[str, str, str]] = []
+    grand_total_math_ok = 0
+    grand_total_math_skipped = 0
+
     for tex in tqdm(tex_files, desc="Parsing LaTeX"):
         try:
             items = extract_latexml(tex, logs_dir) if USE_LATEXML else []
         except Exception as e:
             print(f"[WARN] LaTeXML failed on {tex.name}: {e}")
             continue
-        
+
         text_new: List[Tuple[str, Path]] = []   
         math_new: List[Tuple[str, Path]] = []
         
         text_outs: List[Tuple[str, Path]] = []
         math_outs: List[Tuple[str, Path]] = []  #輸出的臨時檔
-
+        
+        math_found = sum(1 for it in items if it.kind == "math")
+        math_skipped = 0
+        math_ok = 0
         # 分成文字與數學
         for k, it in enumerate(items):
             sub = it.kind #類型
             out_png_tmp = tmp_dir / f"{tex.stem}_{sub}_{k:05d}.png"
             key = f"{sub}::{it.content}"
+            
+            if sub == "math":
+                if not prepare_math_body(it.content):
+                    math_skipped += 1
+                    continue
+
             # 快取命中 → 複製
             if key in token2png and Path(token2png[key]).exists():
                 shutil.copy(token2png[key], out_png_tmp)
                 (text_outs if sub == "text" else math_outs).append((it.content, out_png_tmp))
+                if sub =="math":
+                    math_ok+=1
             else:
                 # 尚未渲染 → 暫存到 new 清單
                 (text_new if sub == "text" else math_new).append((it.content, out_png_tmp))
@@ -290,18 +361,43 @@ def build_dataset(tex_root: Path, out_root: Path):
             batch = math_new[i:i+MATH_BATCH]
             tokens = [t for t, _ in batch]
             outs_tmp = [p for _, p in batch]
+            ok_in_batch = 0
             try:
-                # 先渲染到暫存，再 copy 到 atoms 並登記快取
-                render_math_batch(tokens, outs_tmp)
-                for token, out_tmp in batch:
+                ok_in_batch = render_math_batch(tokens, outs_tmp, logs_dir=logs_dir)
+                # 單筆備援：只對尚未產生的檔做
+                for token, out_tmp in batch[:ok_in_batch]:
                     cache_png = atom_path(atoms_dir, "math", token)
                     if not cache_png.exists():
                         shutil.copy(out_tmp, cache_png)
                     token2png[f"math::{token}"] = str(cache_png)
                     math_outs.append((token, out_tmp))
+                math_ok += ok_in_batch
+
+                # 剩下沒成功的用 single fallback
+                if ok_in_batch < len(batch):
+                    rest = batch[ok_in_batch:]
+                    for token, out_tmp in rest:
+                        if render_math_single(token, out_tmp, logs_dir=logs_dir):
+                            cache_png = atom_path(atoms_dir, "math", token)
+                            if not cache_png.exists():
+                                shutil.copy(out_tmp, cache_png)
+                            token2png[f"math::{token}"] = str(cache_png)
+                            math_outs.append((token, out_tmp))
+                            math_ok += 1
+                        else:
+                            math_skipped += 1
             except Exception as e:
                 print(f"[WARN] batch render failed ({tex.name} math {i}): {e}")
-
+                for token, out_tmp in batch:
+                    if render_math_single(token, out_tmp, logs_dir=logs_dir):
+                        cache_png = atom_path(atoms_dir, "math", token)
+                        if not cache_png.exists():
+                            shutil.copy(out_tmp, cache_png)
+                        token2png[f"math::{token}"] = str(cache_png)
+                        math_outs.append((token, out_tmp))
+                        math_ok += 1
+                    else:
+                        math_skipped += 1
         # 把本篇的臨時輸出併到 all_pngs
         for token, out_tmp in text_outs:
             all_pngs.append((str(out_tmp), "text", token))
@@ -310,7 +406,10 @@ def build_dataset(tex_root: Path, out_root: Path):
 
         # 增量存快取（防中途中斷）
         cache_file.write_text(json.dumps(token2png, ensure_ascii=False, indent=2), encoding="utf-8")
-
+        print(f"[STATS] {tex.name} | math_found={math_found}, skipped={math_skipped}, ok={math_ok}")
+        grand_total_math_ok += math_ok
+        grand_total_math_skipped += math_skipped
+    print(f"[TOTAL] math_ok={grand_total_math_ok}, math_skipped={grand_total_math_skipped}, total_samples={len(all_pngs)}")
     # --- 資料分割 ---
     random.shuffle(all_pngs)
     n = len(all_pngs)
